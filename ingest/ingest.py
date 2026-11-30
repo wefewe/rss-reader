@@ -20,6 +20,7 @@ import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
+from contextlib import asynccontextmanager
 from bs4 import BeautifulSoup
 import httpx
 from playwright.async_api import async_playwright
@@ -34,6 +35,31 @@ DATA_DIR = "/data"
 STORAGE_STATE_FILE = os.path.join(DATA_DIR, "storage_state.json")
 WATERMARK_FILE = os.path.join(DATA_DIR, "watermark.json")
 COOKIE_FILE = os.path.join(DATA_DIR, "linuxdo_cookie.txt")
+STATUS_FILE = os.path.join(DATA_DIR, "ingest-status.json")
+
+
+def write_status(state, error=None):
+    record = {"state": state, "checked_at": datetime.now(timezone.utc).isoformat()}
+    if error:
+        record["error"] = error
+    path = STATUS_FILE + ".tmp"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+    os.replace(path, STATUS_FILE)
+
+
+@asynccontextmanager
+async def managed_browser():
+    """Always close Chromium, including exceptions and cancelled ingestion cycles."""
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]
+        )
+        try:
+            yield browser
+        finally:
+            await asyncio.wait_for(browser.close(), timeout=20)
 
 READER_API_URL = os.getenv("READER_API_URL", "http://rss-reader:8000/api/reader/ingestexternalfeed")
 READER_API_KEY = os.getenv("READER_API_KEY", "")
@@ -250,16 +276,13 @@ async def run_ingest_cycle():
     if not raw_cookie:
         logger.error("No _t cookie found in storage_state.json or linuxdo_cookie.txt!")
         await send_telegram_alert("⚠️ [RSS Ingest] 未检测到 LINUX DO Cookie，无法启动投喂管线！")
+        write_status('degraded', 'missing session cookie')
         return
 
     unquoted_cookie = urllib.parse.unquote(raw_cookie)
     watermark = load_watermark()
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]
-        )
+    async with managed_browser() as browser:
         context_kwargs = {
             "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
             "viewport": {"width": 1280, "height": 800}
@@ -306,8 +329,7 @@ async def run_ingest_cycle():
                 if "login" in page.url.lower() or "登录" in title or "LINUX DO" not in title:
                     logger.error(f"Session expired or blocked! URL={page.url}, Title={title}")
                     await send_telegram_alert(f"⚠️ [RSS Ingest] LINUX DO 登录会话已失效 (URL: {page.url})，请及时更新 Cookie 凭证！")
-                    await page.close()
-                    await browser.close()
+                    write_status('degraded', 'session expired or access denied')
                     return
 
             await context.storage_state(path=STORAGE_STATE_FILE)
@@ -322,9 +344,8 @@ async def run_ingest_cycle():
                 if ok:
                     save_watermark(watermark)
 
-        await browser.close()
-
     logger.info("=== Ingestion Cycle Completed ===")
+    write_status('ok')
 
 async def main_loop():
     if "--once" in sys.argv:
@@ -336,6 +357,7 @@ async def main_loop():
             await run_ingest_cycle()
         except Exception as e:
             logger.error(f"Unexpected error in ingest cycle: {e}")
+            write_status('failed', type(e).__name__)
         
         logger.info(f"Sleeping for {INTERVAL_MINUTES} minutes until next cycle...")
         await asyncio.sleep(INTERVAL_MINUTES * 60)
