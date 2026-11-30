@@ -1,5 +1,8 @@
 FROM mcr.microsoft.com/playwright/python:v1.48.0-noble
 
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # 安装 Python 运行依赖
@@ -17,4 +20,5 @@ ENV INGEST_INTERVAL_MINUTES=30 \
 VOLUME ["/data"]
 
 # 启动即运行脚本，轮询间隔由 INGEST_INTERVAL_MINUTES 环境变量控制
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["python3", "-u", "/app/ingest.py"]
